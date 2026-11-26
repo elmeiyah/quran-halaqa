@@ -1103,9 +1103,9 @@ function calcDone(tasks, settings) {
    LocalDB : وضع تجريبي على الجهاز نفسه
    ================================================================ */
 const SupaDB = {
-  async rpc(fn, params) {
+  async rpc(fn, params, keep) {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
-      method: "POST",
+      method: "POST", keepalive: !!keep,
       headers: { "apikey": SUPABASE_KEY, "Authorization": "Bearer " + SUPABASE_KEY, "Content-Type": "application/json" },
       body: JSON.stringify(params || {})
     });
@@ -1121,7 +1121,7 @@ const SupaDB = {
   updateMe(t, patch) { return this.rpc("app_update_me", { p_token: t, p_patch: patch }); },
   login(name, pin) { return this.rpc("app_login", { p_name: name, p_pin: pin }); },
   getDay(t, d) { return this.rpc("app_get_day", { p_token: t, p_date: d }); },
-  saveDay(t, d, tasks, note) { return this.rpc("app_save_day", { p_token: t, p_date: d, p_tasks: tasks, p_note: note }); },
+  saveDay(t, d, tasks, note, keep) { return this.rpc("app_save_day", { p_token: t, p_date: d, p_tasks: tasks, p_note: note }, keep); },
   weekSummary(t, w) { return this.rpc("app_my_week", { p_token: t, p_week: w }); },
   history(t) { return this.rpc("app_my_history", { p_token: t }); },
   leaderboard(t, w) { return this.rpc("app_leaderboard", { p_token: t, p_week: w }); },
@@ -1583,6 +1583,7 @@ function route() {
   const app = $("#app");
   app.scrollTop = 0;
   if (typeof cClearTimer === "function") cClearTimer();
+  if (pendingSave) flushSave();
   document.querySelectorAll(".c-sheet,.c-cardsheet,.sheet").forEach(x => x.remove());
   window.scrollTo(0, 0);
   if (isClay()) {
@@ -1760,7 +1761,7 @@ async function viewToday(app) {
   const open = programDay(st);
   const days = openDays(st);
   const openIsTask = st.task_days.includes(dowOf(open));
-  if (!days.includes(S.date)) { S.date = days[0] || open; S.picked = false; }
+  syncDay(open, days);
   const isTask = openIsTask || !!S.picked;
   const sel = S.date, sdow = dowOf(sel);
   const late = isTask && sel !== open;
@@ -1796,7 +1797,7 @@ async function viewToday(app) {
   </div>${nav("today")}`;
 
   app.querySelectorAll(".dchip").forEach(b => {
-    b.onclick = () => { S.date = b.dataset.day; S.picked = true; viewToday(app); };
+    b.onclick = () => { S.date = b.dataset.day; S.picked = true; S.pickedOpen = open; viewToday(app); };
   });
 
   const main = $("#d-main");
@@ -1822,7 +1823,7 @@ async function viewToday(app) {
   }
 
   let saved;
-  try { saved = await DB.getDay(S.token, sel); } catch (e) { toast(e.message); saved = { tasks: {}, note: "" }; }
+  try { saved = await DB.getDay(S.token, sel); } catch (e) { if (sessionGone(e)) return; toast(e.message); saved = { tasks: {}, note: "" }; }
   dayState = { tasks: saved.tasks || {}, note: saved.note || "", saving: false };
 
   main.innerHTML = `
@@ -1903,15 +1904,78 @@ function paintGrowth(done, total) {
     </div>`;
 }
 
-let saveTimer = null;
-function persist() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      await DB.saveDay(S.token, S.date, dayState.tasks, dayState.note);
-    } catch (e) { toast(e.message); }
-  }, 450);
+/* ---------------- رسائل التذكير: صيغة مريم لكل يوم من أيام المهام ---------------- */
+const REMINDERS = {
+  0: n => `السلام عليكم${n ? " يا " + n : ""} 🤍\nأسبوع جديد وغيمة جديدة ☁️\nجدّدي نيّتك، وابدئي أسبوعك بخطوة ثابتة — أول قطرة تبدأ منك.\nبانتظارك لتسجيل الانجاز`,
+  1: n => `${n ? n + ".. " : ""}قال ﷺ: «أحبّ الأعمال إلى الله أدومها وإن قلّ» 🤍\nالثبات اليومي هو سرّ الإتقان، ولو كان قليلًا. اذكرك بتسجيل المهام اليومية`,
+  2: n => `${n ? n + " " : ""}وصلنا نص الطريق، والغيم صار يثقُل 🌦️\nتذكير لطيف بمهامك اليومية`,
+  3: n => `قربنا من نهاية الأسبوع 🌧️\n${n ? n + " .. " : ""}كل مهمة قطرة، وقطرة على قطرة تصير غيث ، مهامك اليومية تنتظرك سارعي بتسجيلها قبل انتهاء الوقت.`,
+  4: n => `${n ? n + " " : ""}ماكو احلى من لما تسردين دون توقف 📖\nثبّتي اللي حفظتيه هالأسبوع، وخلّي أرضك تُنبت بإذن الله 🌱 مهمة وحدة بس لا تنسينها وسجليها\nسجّلي إنجازك قبل ما يقفل الإدخال الجمعة الساعة ١٠ مساءً`
+};
+function reminderText(dow, name) {
+  const first = String(name || "").trim().split(/\s+/)[0];
+  const f = REMINDERS[dow] || (n => `${n ? n + " " : ""}تذكير لطيف بمهامك اليومية 💧`);
+  return f(first) + "\n" + location.origin + location.pathname;
 }
+
+/* ---------------- الحفظ ----------------
+   كل تعديل يُلتقط مع تاريخه لحظتها (عشان ما ينحفظ على يوم ثاني)،
+   ويُرسل بعد لحظة — أو فورًا إذا الحافظة طلعت من الصفحة أو قفلت الجوال. */
+let saveTimer = null, pendingSave = null, saveBusy = null;
+function persist() {
+  pendingSave = { token: S.token, date: S.date, tasks: JSON.parse(JSON.stringify(dayState.tasks || {})), note: dayState.note || "" };
+  setSaveState("saving");
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => flushSave(), 350);
+}
+async function flushSave(keep) {
+  clearTimeout(saveTimer);
+  if (saveBusy) { await saveBusy.catch(() => { }); }
+  const p = pendingSave; if (!p) return true;
+  pendingSave = null;
+  saveBusy = DB.saveDay(p.token, p.date, p.tasks, p.note, keep);
+  try {
+    await saveBusy; setSaveState("ok"); return true;
+  } catch (e) {
+    if (!pendingSave) pendingSave = p;
+    setSaveState("err");
+    if (!sessionGone(e)) toast("⚠️ ما انحفظ إنجازك: " + e.message, 6000);
+    return false;
+  } finally { saveBusy = null; }
+}
+function setSaveState(st) {
+  S.saveState = st;
+  const b = document.getElementById("c-save"); if (!b) return;
+  b.className = "c-chip " + (st === "err" ? "late" : st === "ok" ? "pri" : "");
+  b.innerHTML = st === "err" ? "⚠️ ما انحفظ — اضغطي للمحاولة" : st === "ok" ? "✓ انحفظ عند المشرفة" : "جارٍ الحفظ…";
+}
+/* الجلسة انتهت (مثلاً حساب من الدورة السابقة) — نطلب الدخول من جديد بدل ما تسجّل على الفاضي */
+function sessionGone(e) {
+  const m = String(e && e.message || "");
+  if (!/الجلسة|جلسة|سجّلي الدخول|سجلي الدخول|token/i.test(m)) return false;
+  store("qc_token", null); store("qc_student", null);
+  S.token = null; S.student = null; pendingSave = null;
+  toast("انتهت جلستك — ادخلي مرة ثانية (أو سجّلي من جديد إذا ما سجّلتِ في هذي الدورة)", 7000);
+  location.hash = "#/login";
+  return true;
+}
+/* اليوم المعروض: اليوم المفتوح دائمًا، إلا إذا الحافظة اختارت يومًا متأخرًا بنفسها
+   (واختيارها ينتهي إذا تغيّر اليوم المفتوح — مثل صفحة مفتوحة من الصبح) */
+function syncDay(open, days) {
+  if (S.pickedOpen !== open) S.picked = false;
+  if (!S.picked || !days.includes(S.date)) { S.date = days[0] || open; S.picked = false; }
+  S.lastOpen = open;
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") { if (pendingSave) flushSave(true); return; }
+  /* رجعت للصفحة: لو تغيّر اليوم المفتوح نحدّثها، ولوحة المشرفة تتحدّث */
+  try {
+    const path = (location.hash.replace(/^#\/?/, "") || "").split("?")[0];
+    if (S.token && (path === "" || path === "today") && S.lastOpen && S.lastOpen !== programDay(S.settings)) route();
+    else if (path === "admin" && S.admin && typeof A !== "undefined" && A.tab === "today" && !document.querySelector(".c-sheet")) viewAdmin($("#app"));
+  } catch (e) { }
+});
+window.addEventListener("pagehide", () => { if (pendingSave) flushSave(true); });
 
 /* ================================================================
    بطاقة المشاركة — تُرسم مباشرة على Canvas (بدون أي مكتبة خارجية)
@@ -2717,7 +2781,7 @@ async function cToday(app) {
   const open = programDay(st);
   const days = openDays(st);
   const openIsTask = st.task_days.includes(dowOf(open));
-  if (!days.includes(S.date)) { S.date = days[0] || open; S.picked = false; }
+  syncDay(open, days);
   const isTask = openIsTask || !!S.picked;
   const sel = S.date;
   const late = isTask && sel !== open;
@@ -2744,7 +2808,7 @@ async function cToday(app) {
     <div id="c-main"><div class="c-card"><p class="c-sub">جارٍ التحميل…</p></div></div>
   </div>${cNav("today")}`;
 
-  app.querySelectorAll("[data-day]").forEach(b => b.onclick = () => { S.date = b.dataset.day; S.picked = true; S.cBack = false; cToday(app); });
+  app.querySelectorAll("[data-day]").forEach(b => b.onclick = () => { S.date = b.dataset.day; S.picked = true; S.pickedOpen = programDay(S.settings); S.cBack = false; cToday(app); });
   $("#c-bell").onclick = () => {
     const close = windowCloses(st, open);
     const parts = [];
@@ -2756,7 +2820,7 @@ async function cToday(app) {
   };
 
   let saved;
-  try { saved = await DB.getDay(S.token, sel); } catch (e) { toast(e.message); saved = { tasks: {}, note: "" }; }
+  try { saved = await DB.getDay(S.token, sel); } catch (e) { if (sessionGone(e)) return; toast(e.message); saved = { tasks: {}, note: "" }; }
   if (S.date !== sel || !$("#c-main")) return;
   dayState = { tasks: saved.tasks || {}, note: saved.note || "", saving: false };
   S.cLast = 0; S.cPrevPct = null; S.cJustDone = false;
@@ -2827,6 +2891,7 @@ function cPaint() {
     <div class="c-tiles">${tilePts}${tileLeft}</div>
     <div>
       <div class="c-sheet-head" style="padding:0 4px"><h3>مهام ${esc(dayName)}</h3><span class="c-chip pri">${ar(done)} من ${ar(total)}</span></div>
+      <div style="padding:6px 4px 0"><button type="button" id="c-save" class="c-chip" style="border:0">…</button></div>
       ${lim ? `<div class="c-note" style="margin:8px 0">${dayNote(S.settings, C.sel)}</div>` : ""}
       <div id="c-list" style="margin-top:10px">${st.tasks.map(t => cRow(t, st)).join("")}</div>
     </div>
@@ -2853,6 +2918,8 @@ function cPaint() {
     requestAnimationFrame(step);
   } else if (pn) pn.textContent = ar(Math.round(r * 100)) + "٪";
   $("#c-card").onclick = () => cMakeCard();
+  setSaveState(S.saveState || "ok");
+  $("#c-save").onclick = () => { if (S.saveState === "err") { if (!pendingSave) persist(); else flushSave(); setSaveState("saving"); } };
 }
 
 /* سطر مهمة واحد (في القائمة) */
@@ -2920,7 +2987,7 @@ async function cRest(app, C) {
       <div class="c-sub" style="font-size:.82rem">نورٌ ما بين الجمعتين</div></div></div>` : ""}
     <button class="c-btn ghost" data-go="board">${IC.trophy} شوفي ترتيب هذا الأسبوع</button>
   </div>${cNav("today")}`;
-  app.querySelectorAll("[data-day]").forEach(b => b.onclick = () => { S.date = b.dataset.day; S.picked = true; S.cBack = false; cToday(app); });
+  app.querySelectorAll("[data-day]").forEach(b => b.onclick = () => { S.date = b.dataset.day; S.picked = true; S.pickedOpen = programDay(S.settings); S.cBack = false; cToday(app); });
   if (nx) cTimer = setInterval(() => { const t = $("#r-left"); if (t) t.textContent = fmtLeft(minutesUntil(nx, C.startH, 0)); else cClearTimer(); }, 30000);
   try {
     const week = weekStartOf(todayStr());
@@ -3203,6 +3270,8 @@ async function cMakeCard() {
   const btn = $("#c-card"); const old = btn ? btn.innerHTML : "";
   if (btn) { btn.textContent = "جارٍ تجهيز البطاقة…"; btn.disabled = true; }
   try {
+    /* البطاقة ما تطلع إلا بعد ما ينحفظ الإنجاز عند المشرفة */
+    if (pendingSave && !(await flushSave())) { if (!S.token) return; toast("⚠️ إنجازك ما انحفظ للحين — تأكدي من النت وجرّبي مرة ثانية", 6000); return; }
     const cv = await cBuildCard();
     const blob = await new Promise((res, rej) => { try { cv.toBlob(b => b ? res(b) : rej(new Error("blob")), "image/png"); } catch (e) { rej(e); } });
     cCardSheet(cv.toDataURL("image/png"), blob);
@@ -3316,9 +3385,9 @@ function cAdminToday(b, app) {
     </div>
     <div class="c-cols">
       <div class="c-card c-list">
-        <div class="between" style="margin-bottom:10px"><h3>لم يسجّلن بعد</h3><span class="c-chip">${ar(absent.length)}</span></div>
+        <div class="between" style="margin-bottom:10px"><h3>لم يسجّلن بعد</h3><span class="row" style="gap:6px">${isTaskDay ? `<button class="c-chip" id="a-remind" style="cursor:pointer">${IC.copy} نسخ تذكير القروب</button>` : ""}<span class="c-chip">${ar(absent.length)}</span></span></div>
         ${absent.length ? absent.map(s => `<div class="it"><span class="c-av">${initial(s.name)}</span><span class="nm">${esc(s.name)}</span>
-          ${s.whatsapp ? `<a class="c-wa" target="_blank" rel="noopener" href="https://wa.me/${esc(waIntl(s.whatsapp))}?text=${encodeURIComponent("تذكير لطيف بمهام اليوم 💧")}">${IC.wa} تذكير واتساب</a>` : `<span class="c-chip">بدون رقم</span>`}</div>`).join("")
+          ${s.whatsapp ? `<a class="c-wa" target="_blank" rel="noopener" href="https://wa.me/${esc(waIntl(s.whatsapp))}?text=${encodeURIComponent(reminderText(dowOf(A.date), s.name))}">${IC.wa} تذكير واتساب</a>` : `<span class="c-chip">بدون رقم</span>`}</div>`).join("")
           : `<p class="c-sub">ما شاء الله، الجميع سجّل 💧</p>`}
         ${lateIds.length ? `<div class="c-group">سجّلن متأخرات · ${ar(lateIds.length)}</div><div class="row" style="flex-wrap:wrap;gap:6px">${lateIds.map(id => `<span class="c-chip late">${esc(nameOf(id))}</span>`).join("")}</div>` : ""}
       </div>
@@ -3330,8 +3399,14 @@ function cAdminToday(b, app) {
         <div class="c-gauge">${cGauge(att)}<div class="c-sub" style="font-size:.8rem">نسبة الحضور</div></div>
       </div>
     </div></div>`;
-  b.querySelectorAll("[data-d]").forEach(x => x.onclick = () => { A.date = x.dataset.d; viewAdmin(app); });
-  $("#a-date").onchange = e => { A.date = e.target.value || pd; viewAdmin(app); };
+  b.querySelectorAll("[data-d]").forEach(x => x.onclick = () => { A.date = x.dataset.d; A.datePicked = x.dataset.d !== pd; viewAdmin(app); });
+  $("#a-date").onchange = e => { A.date = e.target.value || pd; A.datePicked = A.date !== pd; viewAdmin(app); };
+  const rm = $("#a-remind");
+  if (rm) rm.onclick = async () => {
+    const txt = reminderText(dowOf(A.date), "");
+    try { await navigator.clipboard.writeText(txt); toast("انسخت رسالة التذكير — الصقيها في القروب"); }
+    catch (e) { const ta = el("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); toast("انسخت رسالة التذكير"); } catch (e2) { } ta.remove(); }
+  };
 }
 
 function cAdminScores(b, app) {
@@ -3359,8 +3434,8 @@ function cAdminScores(b, app) {
         <td class="tot" data-total>${ar(r.total)}</td></tr>`).join("")}</tbody></table></div></div>`
       : `<div class="c-card"><p class="c-sub" style="text-align:center">ما فيه حافظات مسجّلات بعد.</p></div>`}
   </div>`;
-  $("#sc-prev").onclick = () => { A.week = shiftDate(A.week, -7); viewAdmin(app); };
-  const nx = $("#sc-next"); if (nx && !nx.disabled) nx.onclick = () => { A.week = shiftDate(A.week, 7); viewAdmin(app); };
+  $("#sc-prev").onclick = () => { A.week = shiftDate(A.week, -7); A.weekPicked = true; viewAdmin(app); };
+  const nx = $("#sc-next"); if (nx && !nx.disabled) nx.onclick = () => { A.week = shiftDate(A.week, 7); A.weekPicked = A.week < weekStartOf(todayStr()); viewAdmin(app); };
   b.querySelectorAll("tr[data-sid] input").forEach(inp => {
     inp.onchange = async () => {
       const tr = inp.closest("tr"), sid = tr.getAttribute("data-sid");
@@ -3693,8 +3768,10 @@ const A = { week: null, date: null, tab: "today", data: null };
 async function viewAdmin(app) {
   const clay = isClay();
   if (!S.admin) return clay ? cAdminLogin(app) : adminLoginView(app);
-  A.week = A.week || weekStartOf(todayStr());
-  A.date = A.date || programDay(S.settings);
+  /* اليوم والأسبوع يتبعان الوقت الحالي، إلا إذا المشرفة اختارت غيرهما بنفسها
+     (عشان الصفحة المفتوحة من قبل الساعة ٥ ما تبقى على اليوم القديم) */
+  if (!A.weekPicked || !A.week) A.week = weekStartOf(todayStr());
+  if (!A.datePicked || !A.date) A.date = programDay(S.settings);
   if (clay) {
     cAdminShell(app);
     try { A.data = await DB.adminData(S.admin, A.week, A.date); }
@@ -3767,9 +3844,9 @@ function weekBar(app, id) {
   </div>`;
 }
 function bindWeek(app, id) {
-  $(`#${id}-prev`).onclick = () => { A.week = shiftDate(A.week, -7); viewAdmin(app); };
+  $(`#${id}-prev`).onclick = () => { A.week = shiftDate(A.week, -7); A.weekPicked = true; viewAdmin(app); };
   const n = $(`#${id}-next`);
-  if (n && !n.disabled) n.onclick = () => { A.week = shiftDate(A.week, 7); viewAdmin(app); };
+  if (n && !n.disabled) n.onclick = () => { A.week = shiftDate(A.week, 7); A.weekPicked = A.week < weekStartOf(todayStr()); viewAdmin(app); };
 }
 
 /* رقم الواتساب بصيغة دولية: الأرقام المحلية (٨ خانات) تأخذ مفتاح الكويت */
@@ -3825,7 +3902,7 @@ function adminToday(b, app) {
       <div class="section-title">لم يسجّلن بعد</div>
       ${absent.length ? absent.map(s => `<div class="between" style="padding:7px 0;border-bottom:1px solid var(--line)">
           <span>${esc(s.name)}</span>
-          ${s.whatsapp ? `<a class="btn ghost sm" target="_blank" rel="noopener" href="https://wa.me/${esc(waIntl(s.whatsapp))}?text=${encodeURIComponent("تذكير لطيف بمهام اليوم 🌱")}">تذكير واتساب</a>` : `<span class="pill mute">بدون رقم</span>`}
+          ${s.whatsapp ? `<a class="btn ghost sm" target="_blank" rel="noopener" href="https://wa.me/${esc(waIntl(s.whatsapp))}?text=${encodeURIComponent(reminderText(dowOf(A.date), s.name))}">تذكير واتساب</a>` : `<span class="pill mute">بدون رقم</span>`}
         </div>`).join("") : `<p class="muted">ما شاء الله، الجميع سجّل اليوم 🌿</p>`}
     </div>
     <div class="panel">
@@ -3835,9 +3912,9 @@ function adminToday(b, app) {
           <div class="muted" style="font-size:.86rem">${esc(e.note)}</div></div>`).join("")
       : `<p class="muted">لا توجد ملاحظات لهذا اليوم.</p>`}
     </div>`;
-  $("#a-date").onchange = e => { A.date = e.target.value || programDay(st); viewAdmin(app); };
+  $("#a-date").onchange = e => { A.date = e.target.value || programDay(st); A.datePicked = A.date !== programDay(st); viewAdmin(app); };
   const nowBtn = $("#a-now");
-  if (nowBtn) nowBtn.onclick = () => { A.date = programDay(st); viewAdmin(app); };
+  if (nowBtn) nowBtn.onclick = () => { A.date = programDay(st); A.datePicked = false; viewAdmin(app); };
 }
 
 /* ---------------- تبويب الدرجات ---------------- */
