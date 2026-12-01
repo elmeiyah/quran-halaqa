@@ -920,6 +920,9 @@ td input[type=number]{width:74px; padding:5px 7px}
   .c-hero.enter .c-drop-in,.c-hero.enter .c-title-in,.c-podium.rise .c-pod{animation:cFade .2s ease-out backwards !important}
   .c-rain{display:none}
 }
+
+.c-table tr.flash td{animation:cFlash 1.8s ease-out}
+@keyframes cFlash{0%,40%{background:color-mix(in srgb,var(--c-pri) 22%, #fff)}100%{background:var(--c-glass-2)}}
 </style>
 </head>
 <body>
@@ -1129,6 +1132,7 @@ const SupaDB = {
   adminData(t, w, d) { return this.rpc("app_admin_data", { p_token: t, p_week: w, p_date: d }); },
   adminSetScore(t, sid, w, kind, pts, note) { return this.rpc("app_admin_set_score", { p_token: t, p_student: sid, p_week: w, p_kind: kind, p_points: pts, p_note: note }); },
   adminSaveSettings(t, s) { return this.rpc("app_admin_save_settings", { p_token: t, p_settings: s }); },
+  adminFlags(t, w, key) { return this.rpc("app_admin_flags", { p_token: t, p_week: w, p_key: key || "major" }); },
   adminUpdateStudent(t, id, patch) { return this.rpc("app_admin_update_student", { p_token: t, p_student: id, p_patch: patch }); },
   adminSetPin(t, id, pin) { return this.rpc("app_admin_set_pin", { p_token: t, p_student: id, p_new: pin }); },
   changeMyPin(t, oldPin, newPin) { return this.rpc("app_change_my_pin", { p_token: t, p_old: oldPin, p_new: newPin }); },
@@ -1325,6 +1329,11 @@ const LocalDB = {
     this.put(d); return { ok: true };
   },
   async adminSaveSettings(t, s) { const d = this.db(); d.settings = { ...d.settings, ...s }; this.put(d); return d.settings; },
+  async adminFlags(t, week, key) {
+    const d = this.db(), end = shiftDate(week, 6);
+    return d.entries.filter(e => e.date >= week && e.date <= end && e.tasks && e.tasks[key || "major"])
+      .map(e => ({ student_id: e.student_id, date: e.date, late: !!e.late })).sort((a, b) => a.date < b.date ? -1 : 1);
+  },
   async adminChangePin(t, newPin) {
     if (!/^\d{4,10}$/.test(newPin)) throw new Error("الرمز أرقام فقط (٤ خانات أو أكثر)");
     const d = this.db(); d.admin_pin = newPin; this.put(d); return { ok: true };
@@ -3425,6 +3434,7 @@ function cAdminScores(b, app) {
         <span>${cur ? "الأسبوع الحالي · " : ""}${esc(arRange(A.week))}</span>
         <button id="sc-next" aria-label="الأسبوع التالي" ${cur ? "disabled" : ""}>${IC.fwd}</button></span>
     </div>
+    <div id="sc-flags"></div>
     <div class="c-lock">${IC.lock} خانة «تصحيح −» لتصحيح إدخال مكرر أو خاطئ — اكتبيه موجبًا والنظام يطرحه. ولا تظهر للحافظة إطلاقًا.</div>
     ${d.rows.length ? `<div class="c-card" style="padding:10px 12px"><div class="c-scroll"><table class="c-table">
       <thead><tr><th>الحافظة</th><th>المهام</th>${kinds.map(([, t]) => `<th>${t}</th>`).join("")}<th>المجموع</th></tr></thead>
@@ -3436,6 +3446,7 @@ function cAdminScores(b, app) {
   </div>`;
   $("#sc-prev").onclick = () => { A.week = shiftDate(A.week, -7); A.weekPicked = true; viewAdmin(app); };
   const nx = $("#sc-next"); if (nx && !nx.disabled) nx.onclick = () => { A.week = shiftDate(A.week, 7); A.weekPicked = A.week < weekStartOf(todayStr()); viewAdmin(app); };
+  scoreFlags(d);
   b.querySelectorAll("tr[data-sid] input").forEach(inp => {
     inp.onchange = async () => {
       const tr = inp.closest("tr"), sid = tr.getAttribute("data-sid");
@@ -3446,6 +3457,12 @@ function cAdminScores(b, app) {
         tr.querySelectorAll("input").forEach(i => { const v = +i.value || 0; manual += i.getAttribute("data-kind") === "penalty" ? -Math.abs(v) : v; });
         row.manual = manual; row.total = row.auto + manual;
         tr.querySelector("[data-total]").textContent = ar(row.total);
+        if (inp.getAttribute("data-kind") === "major_review") {
+          const v = inp.value === "" ? 0 : +inp.value;
+          const sc = A.data.scores.find(x => x.student_id === sid && x.kind === "major_review");
+          if (sc) sc.points = v; else A.data.scores.push({ student_id: sid, kind: "major_review", points: v });
+          scoreFlags(A.data);
+        }
         toast(inp.getAttribute("data-kind") === "penalty" && (+inp.value || 0) > 0 ? `تم التصحيح (−${Math.abs(+inp.value)}) — لا يظهر للحافظة` : "تم الحفظ");
       } catch (e) { toast(e.message); }
     };
@@ -3758,6 +3775,55 @@ async function pairsPDF(groups, byId) {
   } catch (e) { if (e && e.name === "AbortError") return; }
   const ok = await saveFile(file, blob);
   toast(ok ? "تم حفظ ملف PDF 💧" : "ما تم الحفظ");
+}
+
+
+/* ================================================================
+   تنبيهات الدرجات: مين أشّرت على «المراجعة الكبرى / تحدّي الأسبوع»
+   هالأسبوع — عشان تضيف المشرفة درجتها
+   ================================================================ */
+async function scoreFlags(d) {
+  const box = $("#sc-flags"); if (!box) return;
+  const st = d.settings || S.settings;
+  const mt = (st.tasks || []).find(t => t.manual);
+  if (!mt) return;
+  let flags;
+  try { flags = await DB.adminFlags(S.admin, A.week, mt.key); }
+  catch (e) {
+    box.innerHTML = /function|app_admin_flags|schema cache/i.test(e.message)
+      ? `<div class="c-note">تنبيهات «${esc(mt.title)}» تحتاج تحديث قاعدة البيانات (supabase-update-9.sql).</div>` : "";
+    return;
+  }
+  if (!$("#sc-flags")) return;
+  const byStu = new Map();
+  flags.forEach(f => { if (!byStu.has(f.student_id)) byStu.set(f.student_id, []); byStu.get(f.student_id).push(f); });
+  const nameOf = id => ((d.students || []).find(s => s.id === id) || (d.rows || []).find(r => r.id === id) || {}).name || "";
+  const graded = id => { const r = d.scores.find(x => x.student_id === id && x.kind === "major_review"); return r && +r.points ? +r.points : 0; };
+  const list = [...byStu.entries()].map(([id, fs]) => ({ id, fs, g: graded(id), name: nameOf(id) }))
+    .filter(x => x.name).sort((a, b) => (!!a.g - !!b.g) || a.name.localeCompare(b.name, "ar"));
+  const pending = list.filter(x => !x.g).length;
+  const title = esc(mt.title);
+  if (!list.length) {
+    box.innerHTML = `<div class="c-card c-list"><div class="between"><h3>${IC.bell.replace("<svg", '<svg style="width:18px;height:18px;vertical-align:-3px"')} تنبيهات ${title}</h3><span class="c-chip">لا يوجد</span></div>
+      <p class="c-sub" style="font-size:.84rem">ما فيه حافظة أشّرت عليها هالأسبوع للحين.</p></div>`;
+    return;
+  }
+  box.innerHTML = `<div class="c-card c-list">
+    <div class="between" style="margin-bottom:4px"><h3>${IC.bell.replace("<svg", '<svg style="width:18px;height:18px;vertical-align:-3px"')} تنبيهات ${title}</h3>
+      <span class="c-chip ${pending ? "late" : "pri"}">${pending ? `${ar(pending)} بانتظار الدرجة` : "كلها أُضيفت ✓"}</span></div>
+    <p class="c-sub" style="font-size:.82rem;margin-bottom:10px">الحافظات اللي أشّرن إنهن سوّوها هالأسبوع — اضغطي الاسم يوديك لخانة درجتها.</p>
+    ${list.map(x => `<button type="button" class="it" data-flag="${x.id}" style="width:100%;text-align:start;border:0;cursor:pointer;font:inherit;color:inherit">
+        <span class="c-av">${initial(x.name)}</span>
+        <div class="tx"><b>${esc(x.name)}</b><small>${x.fs.map(f => `${esc(AR_DAYS[dowOf(f.date)])} ${ar(new Date(f.date + "T00:00:00Z").getUTCDate())}${f.late ? " (متأخر)" : ""}`).join(" · ")}</small></div>
+        <span class="c-chip ${x.g ? "pri" : "late"}">${x.g ? `✓ أُضيفت (${ar(x.g)})` : "بانتظار الدرجة"}</span></button>`).join("")}
+  </div>`;
+  box.querySelectorAll("[data-flag]").forEach(btn => btn.onclick = () => {
+    const tr = document.querySelector(`tr[data-sid="${btn.dataset.flag}"]`); if (!tr) return;
+    tr.scrollIntoView({ behavior: "smooth", block: "center" });
+    const inp = tr.querySelector('input[data-kind="major_review"]');
+    tr.classList.add("flash"); setTimeout(() => tr.classList.remove("flash"), 1800);
+    if (inp) setTimeout(() => inp.focus({ preventScroll: true }), 350);
+  });
 }
 
 /* ================================================================
