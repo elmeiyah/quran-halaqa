@@ -951,7 +951,7 @@ const DEFAULT_SETTINGS = {
   supervisor_whatsapp: "",
   entry_start_hour: 17,
   extended_windows: { "4": { until_dow: 5, until_hour: 22 } },
-  day_only_tasks: { "4": ["cumulative"] },
+  day_only_tasks: { "4": ["cumulative", "major"] },
   day_hidden_tasks: { "0": ["cumulative"] },
   day_hidden_tasks: { "0": ["cumulative"] },
   tasks: [
@@ -1758,7 +1758,7 @@ function dayNote(st, pd) {
   const only = (st.day_only_tasks || {})[dw];
   if (only && only.length) {
     const n = tasksForDay(st, pd).length;
-    return `${day} — المتاح فيه ${n === 1 ? "مهمة واحدة" : n + " مهام"} فقط، وباقي المهام مقفلة.`;
+    return `${day} — المتاح فيه ${n === 1 ? "مهمة واحدة" : n === 2 ? "مهمتان" : n + " مهام"} فقط، وباقي المهام مقفلة.`;
   }
   const h = hiddenTitles(st, pd);
   if (h.length) return `${day} — بدون ${esc(h.join(" و"))}.`;
